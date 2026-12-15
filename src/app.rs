@@ -11,6 +11,7 @@ use crate::pointer::{self, PointerParams, PointerPath, PointerResults};
 use crate::process::{self, ProcessInfo};
 use crate::scan::{self, Progress, ScanRequest, ScanResults, ScanSettings, ScanType};
 use crate::ct;
+use crate::locate::{self, Clue};
 use crate::table::{self, CheatEntry, EntryKind, Freezer};
 use crate::theme;
 use crate::debugger::{self, WatchKind, Watcher};
@@ -139,11 +140,13 @@ struct Attached {
     alive: bool,
     /// Symbols registered by Auto Assembler scripts (lower-case names).
     symbols: std::collections::HashMap<String, u64>,
+    /// Table bases located by memory search (lower-case names → object address).
+    bases: std::collections::HashMap<String, u64>,
 }
 
 impl Attached {
     fn resolver(&self) -> Resolver<'_> {
-        Resolver { handle: Some(&self.handle), modules: &self.modules, pointer_size: self.pointer_size, symbols: Some(&self.symbols) }
+        Resolver { handle: Some(&self.handle), modules: &self.modules, pointer_size: self.pointer_size, symbols: Some(&self.symbols), bases: Some(&self.bases) }
     }
 }
 
@@ -197,6 +200,55 @@ struct TableDialog {
     save: bool,
     path: String,
     error: String,
+    /// A file picker that is open; sends the chosen path (None if cancelled).
+    browse: Option<mpsc::Receiver<Result<Option<String>, String>>>,
+}
+
+/// Opens the desktop's file picker in the background: KDE's `kdialog`, else `zenity`.
+fn pick_table_file(save: bool, current: &str) -> mpsc::Receiver<Result<Option<String>, String>> {
+    let (tx, rx) = mpsc::channel();
+    let start = {
+        let p = std::path::Path::new(current.trim());
+        if p.is_file() || (save && p.parent().is_some_and(|d| d.is_dir())) {
+            current.trim().to_string()
+        } else if p.is_dir() {
+            format!("{}/", current.trim().trim_end_matches('/'))
+        } else {
+            std::env::var("HOME").map(|h| format!("{h}/")).unwrap_or_default()
+        }
+    };
+    std::thread::spawn(move || {
+        let filter = "Cheat tables (*.ct *.CT *.json)";
+        let kde = std::process::Command::new("kdialog")
+            .arg(if save { "--getsavefilename" } else { "--getopenfilename" })
+            .arg(&start)
+            .arg(filter)
+            .arg("--title")
+            .arg(if save { "Save cheat table" } else { "Open cheat table" })
+            .output();
+        let out = match kde {
+            Ok(o) => Ok(o),
+            Err(_) => {
+                let mut c = std::process::Command::new("zenity");
+                c.arg("--file-selection").arg(format!("--filename={start}")).arg("--file-filter=Cheat tables | *.ct *.CT *.json").arg("--file-filter=All files | *");
+                if save {
+                    c.arg("--save").arg("--confirm-overwrite");
+                }
+                c.output()
+            }
+        };
+        let res = match out {
+            // Both tools exit with 1 when the user cancels.
+            Ok(o) if o.status.success() => {
+                let path = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                Ok((!path.is_empty()).then_some(path))
+            }
+            Ok(_) => Ok(None),
+            Err(_) => Err("No file picker found (install kdialog or zenity); type the path instead.".into()),
+        };
+        let _ = tx.send(res);
+    });
+    rx
 }
 
 struct MemView {
@@ -209,6 +261,20 @@ struct MemView {
     rows: usize,
     disasm: bool,
     disasm_addr: u64,
+}
+
+/// "Table bases" window: locate the objects a table's entries start from.
+#[derive(Default)]
+struct BasesWin {
+    open: bool,
+    /// Lower-case name of the base being located.
+    sel: Option<String>,
+    /// Entry index → value the user sees in the game.
+    inputs: std::collections::HashMap<usize, String>,
+    manual: String,
+    job: Option<(Arc<Progress>, mpsc::Receiver<Result<Vec<u64>, String>>, Instant)>,
+    results: Vec<u64>,
+    msg: String,
 }
 
 struct PtrScan {
@@ -256,6 +322,7 @@ enum Action {
     EntryValue(usize),
     EditEntry(usize),
     DeleteEntry(usize),
+    DeleteEntries(Vec<usize>),
     PointerScan(u64, ValueType, usize),
     Collapse(usize),
     Watch(u64, usize, WatchKind),
@@ -271,6 +338,8 @@ pub struct App {
     proc_selected: Option<i32>,
     attached: Option<Attached>,
     my_uid: u32,
+    /// RCheat has CAP_SYS_PTRACE (setcap): shown as a warning in the title bar.
+    ptrace_cap: bool,
 
     // scan inputs
     vt: ValueType,
@@ -301,6 +370,9 @@ pub struct App {
     ct_extra: Vec<String>,
     ct_version: String,
     entry_sel: Option<usize>,
+    /// Address-list multi-selection (Ctrl/Shift-click); empty means just `entry_sel`.
+    entry_multi: std::collections::BTreeSet<usize>,
+    entry_anchor: Option<usize>,
     freezer: Freezer,
     hotkeys: Hotkeys,
 
@@ -312,6 +384,7 @@ pub struct App {
     about: bool,
     memview: MemView,
     ptr: PtrScan,
+    bases_win: BasesWin,
     watcher: Option<Watcher>,
     watch_sel: Option<usize>,
     /// Code patched with NOPs: address -> original bytes.
@@ -333,6 +406,7 @@ impl App {
             proc_selected: None,
             attached: None,
             my_uid: process::current_uid(),
+            ptrace_cap: process::has_ptrace_cap(),
             vt: ValueType::I32,
             scan_type: ScanType::Exact,
             value1: String::new(),
@@ -356,6 +430,8 @@ impl App {
             ct_extra: Vec::new(),
             ct_version: "46".into(),
             entry_sel: None,
+            entry_multi: Default::default(),
+            entry_anchor: None,
             freezer: Freezer::new(),
             hotkeys: Hotkeys::start(cc.egui_ctx.clone()),
             value_dialog: None,
@@ -364,6 +440,7 @@ impl App {
             error_popup: None,
             about: false,
             ptr: PtrScan::default(),
+            bases_win: BasesWin::default(),
             memview: MemView {
                 open: false,
                 addr_text: String::new(),
@@ -387,7 +464,7 @@ impl App {
             let l = a.to_ascii_lowercase();
             (l.ends_with(".ct") || l.ends_with(".json")) && std::path::Path::new(a).is_file()
         }) {
-            app.table_dialog = Some(TableDialog { save: false, path, error: String::new() });
+            app.table_dialog = Some(TableDialog { save: false, path, error: String::new(), browse: None });
             app.load_table_from_dialog();
         }
         let mut args = std::env::args();
@@ -415,6 +492,10 @@ impl App {
     // -------------------------------------------------------------- process
 
     fn attach(&mut self, info: ProcessInfo) {
+        if let Err(e) = process::check_owner(info.pid) {
+            self.error_popup = Some(e);
+            return;
+        }
         let regions = match memory::read_maps(info.pid) {
             Ok(r) => r,
             Err(e) => {
@@ -462,6 +543,7 @@ impl App {
             refreshed: Instant::now(),
             alive: true,
             symbols: Default::default(),
+            bases: Default::default(),
         });
         self.proc_dialog = false;
     }
@@ -645,6 +727,7 @@ impl App {
             .unwrap_or_else(|| format!("{addr:X}"));
         self.entries.push(CheatEntry::new(desc.into(), expr, vt, len));
         self.entry_sel = Some(self.entries.len() - 1);
+                self.entry_multi.clear();
     }
 
     fn apply_actions(&mut self) {
@@ -736,7 +819,33 @@ impl App {
                         }
                         self.entries.drain(i..end);
                         self.entry_sel = if self.entries.is_empty() { None } else { Some(i.min(self.entries.len() - 1)) };
+                        self.entry_multi.clear();
                     }
+                }
+                Action::DeleteEntries(mut list) => {
+                    // Each selected entry goes with everything under it; overlapping
+                    // ranges are merged, then removed from the bottom up.
+                    list.sort_unstable();
+                    list.dedup();
+                    let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
+                    for i in list.into_iter().filter(|&i| i < self.entries.len()) {
+                        if ranges.last().is_some_and(|r| r.contains(&i)) {
+                            continue;
+                        }
+                        ranges.push(i..self.descendants(i).end);
+                    }
+                    for r in ranges.iter().rev() {
+                        for i in r.clone() {
+                            if self.entries[i].kind == EntryKind::Script && self.entries[i].active {
+                                self.set_active(i, false);
+                            }
+                        }
+                        self.entries.drain(r.clone());
+                    }
+                    let first = ranges.first().map_or(0, |r| r.start);
+                    self.entry_sel = if self.entries.is_empty() { None } else { Some(first.min(self.entries.len() - 1)) };
+                    self.entry_multi.clear();
+                    self.entry_anchor = self.entry_sel;
                 }
                 Action::Collapse(i) => {
                     if let Some(e) = self.entries.get_mut(i) {
@@ -766,11 +875,15 @@ impl App {
                     }
                     ui.separator();
                     if ui.button("Load cheat table…").clicked() {
-                        self.table_dialog = Some(TableDialog { save: false, path: self.default_table_path(), error: String::new() });
+                        let path = self.default_table_path();
+                        let browse = Some(pick_table_file(false, &path));
+                        self.table_dialog = Some(TableDialog { save: false, path, error: String::new(), browse });
                         ui.close();
                     }
                     if ui.button("Save cheat table…").clicked() {
-                        self.table_dialog = Some(TableDialog { save: true, path: self.default_table_path(), error: String::new() });
+                        let path = self.default_table_path();
+                        let browse = Some(pick_table_file(true, &path));
+                        self.table_dialog = Some(TableDialog { save: true, path, error: String::new(), browse });
                         ui.close();
                     }
                     ui.separator();
@@ -786,6 +899,7 @@ impl App {
                     if ui.button("Clear address list").clicked() {
                         self.entries.clear();
                         self.entry_sel = None;
+                        self.entry_multi.clear();
                         ui.close();
                     }
                 });
@@ -1128,6 +1242,15 @@ impl App {
 
     // -------------------------------------------------------------- UI: address list
 
+    /// The address-list rows the user has selected, in table order.
+    fn selected_entries(&self) -> Vec<usize> {
+        if self.entry_multi.is_empty() {
+            self.entry_sel.into_iter().collect()
+        } else {
+            self.entry_multi.iter().copied().collect()
+        }
+    }
+
     fn ui_address_list(&mut self, ui: &mut egui::Ui) {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
@@ -1137,13 +1260,27 @@ impl App {
                     self.actions.push(Action::Browse(addr));
                 }
             }
+            let bases = self.table_bases();
+            if !bases.is_empty() {
+                let located = self.attached.as_ref().map_or(0, |a| bases.iter().filter(|b| a.bases.contains_key(&b.0)).count());
+                let label = if located == bases.len() {
+                    "Table bases".to_string()
+                } else {
+                    format!("Table bases ({} to locate)", bases.len() - located)
+                };
+                if ui.button(label).on_hover_text("Find the objects this table's entries start from, using values you can see in the game").clicked() {
+                    self.bases_win.open = true;
+                }
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("Add Address Manually").clicked() {
                     self.open_add_dialog();
                 }
-                if let Some(i) = self.entry_sel {
-                    if ui.button("Delete").clicked() {
-                        self.actions.push(Action::DeleteEntry(i));
+                let chosen = self.selected_entries();
+                if !chosen.is_empty() {
+                    let label = if chosen.len() == 1 { "Delete".to_string() } else { format!("Delete {} selected", chosen.len()) };
+                    if ui.button(label).clicked() {
+                        self.actions.push(Action::DeleteEntries(chosen));
                     }
                 }
             });
@@ -1173,6 +1310,9 @@ impl App {
 
         let dark = ui.visuals().dark_mode;
         let mut sel = self.entry_sel;
+        let mut multi = std::mem::take(&mut self.entry_multi);
+        let mut anchor = self.entry_anchor;
+        let mods = ui.input(|i| i.modifiers);
         let actions = &mut self.actions;
         let modules = self.attached.as_ref().map(|a| a.modules.as_slice()).unwrap_or(&[]);
         rows_area(ui, "addrlist", visible.len(), |ui, range| {
@@ -1229,14 +1369,34 @@ impl App {
                     (ty, None),
                     (value, None),
                 ];
-                let (resp, colhit) = table_row(ui, &cols, &cells, sel == Some(i), row % 2 == 1);
+                let selected = multi.contains(&i) || (multi.is_empty() && sel == Some(i));
+                let (resp, colhit) = table_row(ui, &cols, &cells, selected, row % 2 == 1);
                 let resp = match &e.resolved {
                     Err(err) if !err.is_empty() => resp.on_hover_text(err),
                     _ => resp,
                 };
                 if resp.clicked() {
+                    if mods.shift {
+                        // Range over the rows as shown (collapsed groups are skipped).
+                        let a = anchor.and_then(|a| visible.iter().position(|&v| v == a)).unwrap_or(row);
+                        multi = visible[a.min(row)..=a.max(row)].iter().copied().collect();
+                    } else if mods.command || mods.ctrl {
+                        if multi.is_empty() {
+                            multi.extend(sel);
+                        }
+                        if !multi.remove(&i) {
+                            multi.insert(i);
+                        }
+                        anchor = Some(i);
+                    } else {
+                        multi.clear();
+                        multi.insert(i);
+                        anchor = Some(i);
+                    }
                     sel = Some(i);
-                    if colhit == Some(0) && checkable {
+                    if mods.shift || mods.command || mods.ctrl {
+                        // Selecting only: don't toggle or collapse.
+                    } else if colhit == Some(0) && checkable {
                         actions.push(Action::ToggleEntry(i));
                     } else if colhit == Some(1) && has_kids {
                         // Clicking the ▸/▾ arrow collapses or expands.
@@ -1256,6 +1416,13 @@ impl App {
                         _ => actions.push(Action::EditEntry(i)),
                     }
                 }
+                if resp.secondary_clicked() && !selected {
+                    // Right-click outside the selection selects just that row.
+                    multi.clear();
+                    multi.insert(i);
+                    anchor = Some(i);
+                }
+                let many = if selected && multi.len() > 1 { multi.len() } else { 0 };
                 resp.context_menu(|ui| {
                     sel = Some(i);
                     if checkable {
@@ -1307,22 +1474,37 @@ impl App {
                         }
                     }
                     ui.separator();
-                    let del = if has_kids { "Delete (with everything under it)" } else { "Delete" };
-                    if ui.button(del).clicked() {
-                        actions.push(Action::DeleteEntry(i));
-                        ui.close();
+                    if many > 0 {
+                        if ui.button(format!("Delete {many} selected")).clicked() {
+                            actions.push(Action::DeleteEntries(multi.iter().copied().collect()));
+                            ui.close();
+                        }
+                    } else {
+                        let del = if has_kids { "Delete (with everything under it)" } else { "Delete" };
+                        if ui.button(del).clicked() {
+                            actions.push(Action::DeleteEntry(i));
+                            ui.close();
+                        }
                     }
                 });
             }
         });
         self.entry_sel = sel;
+        self.entry_multi = multi;
+        self.entry_anchor = anchor;
 
         let typing = ui.ctx().memory(|m| m.focused().is_some());
         if !typing && self.value_dialog.is_none() && self.entry_dialog.is_none() {
-            if let Some(i) = self.entry_sel {
-                if ui.input(|i| i.key_pressed(egui::Key::Delete)) {
-                    self.actions.push(Action::DeleteEntry(i));
+            if ui.input(|i| i.key_pressed(egui::Key::Delete)) {
+                let chosen = self.selected_entries();
+                if !chosen.is_empty() {
+                    self.actions.push(Action::DeleteEntries(chosen));
                 }
+            }
+            if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::A)) && ui.ui_contains_pointer() {
+                self.entry_multi = visible.iter().copied().collect();
+            }
+            if let Some(i) = self.entry_sel {
                 if ui.input(|i| i.key_pressed(egui::Key::Space)) {
                     self.actions.push(Action::ToggleEntry(i));
                 }
@@ -1697,6 +1879,7 @@ impl App {
                             e.hotkeys = d.hotkeys.clone();
                             self.entries.push(e);
                             self.entry_sel = Some(self.entries.len() - 1);
+                self.entry_multi.clear();
                         }
                     }
                     close = true;
@@ -1712,10 +1895,36 @@ impl App {
         if let Some(d) = &mut self.table_dialog {
             let mut close = false;
             let mut apply = false;
+            // A file was picked: loading starts right away; saving still needs a click.
+            if let Some(rx) = &d.browse {
+                match rx.try_recv() {
+                    Ok(res) => {
+                        d.browse = None;
+                        match res {
+                            Ok(Some(p)) => {
+                                d.path = p;
+                                d.error.clear();
+                                apply = !d.save;
+                            }
+                            Ok(None) => {}
+                            Err(e) => d.error = e,
+                        }
+                    }
+                    Err(mpsc::TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(100)),
+                    Err(mpsc::TryRecvError::Disconnected) => d.browse = None,
+                }
+            }
             let title = if d.save { "Save cheat table" } else { "Load cheat table" };
             egui::Window::new(title).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
                 ui.label("File path:");
-                ui.add(egui::TextEdit::singleline(&mut d.path).desired_width(460.0));
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut d.path).desired_width(460.0));
+                    if d.browse.is_some() {
+                        ui.spinner();
+                    } else if ui.button("Browse…").clicked() {
+                        d.browse = Some(pick_table_file(d.save, &d.path));
+                    }
+                });
                 if !d.error.is_empty() {
                     ui.colored_label(theme::get().red, &d.error);
                 }
@@ -1792,7 +2001,7 @@ impl App {
                 if go {
                     let resolved = match att {
                         Some(a) => a.resolver().resolve(&mv.addr_text),
-                        None => Resolver { handle: None, modules: &[], pointer_size: 8, symbols: None }.resolve(&mv.addr_text),
+                        None => Resolver { handle: None, modules: &[], pointer_size: 8, symbols: None, bases: None }.resolve(&mv.addr_text),
                     };
                     match resolved {
                         Ok(a) => {
@@ -2218,7 +2427,13 @@ impl App {
                                 self.ct_extra = t.extra;
                                 self.ct_version = t.version;
                                 self.entry_sel = None;
+                        self.entry_multi.clear();
+                                self.entry_multi.clear();
                                 self.table_dialog = None;
+                                let bases = self.table_bases().len();
+                                if bases > 0 {
+                                    self.status.push_str(&format!(" — {bases} table base(s) to locate: press \"Table bases\""));
+                                }
                             }
                             Err(e) => error = Some(e),
                         }
@@ -2230,6 +2445,8 @@ impl App {
                                 self.entries = t.entries;
                                 self.ct_extra.clear();
                                 self.entry_sel = None;
+                        self.entry_multi.clear();
+                                self.entry_multi.clear();
                                 self.table_dialog = None;
                             }
                             Err(e) => error = Some(e),
@@ -2300,7 +2517,7 @@ impl App {
 
     /// Runs the [ENABLE] or [DISABLE] part of an Auto Assembler script.
     fn run_script(&mut self, _i: usize, _enable: bool) -> Result<(), String> {
-        Err("Auto Assembler scripts can't run yet: this part of .CT support is still being built.".into())
+        Err("RCheat doesn't run Auto Assembler scripts, because they change the game's code. The table's value entries work: use \"Table bases\" to locate the objects they start from.".into())
     }
 
     /// Disables every active script (before replacing the table or detaching).
@@ -2310,6 +2527,224 @@ impl App {
                 self.set_active(j, false);
             }
         }
+    }
+
+    /// Table bases: names an entry's address starts from as `[name]` that RCheat can't
+    /// resolve itself (in Cheat Engine a script would have stored them). Returns
+    /// (lower-case name, display name, value-entry indices), in table order.
+    fn table_bases(&self) -> Vec<(String, String, Vec<usize>)> {
+        let mut out: Vec<(String, String, Vec<usize>)> = Vec::new();
+        for (i, e) in self.entries.iter().enumerate() {
+            if e.kind != EntryKind::Value {
+                continue;
+            }
+            let Some(p) = locate::parse_base_path(&e.address) else { continue };
+            if let Some(a) = &self.attached {
+                if a.symbols.contains_key(&p.base) || a.modules.iter().any(|m| m.name.eq_ignore_ascii_case(&p.base)) {
+                    continue;
+                }
+            }
+            match out.iter_mut().find(|b| b.0 == p.base) {
+                Some(b) => b.2.push(i),
+                None => {
+                    let shown = e.address.trim_start_matches('[').split(']').next().unwrap_or(&p.base).trim().to_string();
+                    out.push((p.base.clone(), shown, vec![i]));
+                }
+            }
+        }
+        // Most-used base first; it's usually the one worth locating.
+        out.sort_by_key(|b| std::cmp::Reverse(b.2.len()));
+        out
+    }
+
+    fn ui_bases(&mut self, ctx: &egui::Context) {
+        if !self.bases_win.open {
+            return;
+        }
+        let bases = self.table_bases();
+        // Collect a finished search.
+        if let Some((_, rx, started)) = &self.bases_win.job {
+            if let Ok(res) = rx.try_recv() {
+                let secs = started.elapsed().as_secs_f32();
+                let w = &mut self.bases_win;
+                match res {
+                    Ok(found) => {
+                        w.msg = match found.len() {
+                            0 => "Not found. Check that the values match what the game shows right now, or try other entries.".into(),
+                            1 => format!("Found in {secs:.1}s and set."),
+                            n => format!("{n} matches in {secs:.1}s. Pick one, or add another value and search again."),
+                        };
+                        if let (1, Some(name), Some(a)) = (found.len(), &w.sel, self.attached.as_mut()) {
+                            a.bases.insert(name.clone(), found[0]);
+                        }
+                        w.results = found;
+                    }
+                    Err(e) => w.msg = e,
+                }
+                w.job = None;
+            }
+        }
+
+        let mut open = true;
+        let mut start = false;
+        let mut set: Option<(String, Option<u64>)> = None;
+        let entries = &self.entries;
+        let att = self.attached.as_ref();
+        let w = &mut self.bases_win;
+        egui::Window::new("Table bases").open(&mut open).default_size([780.0, 560.0]).show(ctx, |ui| {
+            ui.label(
+                "These entries start from an object that a Cheat Engine script would find. \
+                 RCheat finds it from values you can see in the game instead. It only reads memory.",
+            );
+            ui.add_space(4.0);
+            egui::Grid::new("bases_list").num_columns(4).striped(true).spacing([14.0, 4.0]).show(ui, |ui| {
+                for (key, shown, idx) in &bases {
+                    ui.label(RichText::new(shown).monospace());
+                    ui.label(if idx.len() == 1 { "1 entry".to_string() } else { format!("{} entries", idx.len()) });
+                    match att.and_then(|a| a.bases.get(key)) {
+                        Some(v) => ui.label(RichText::new(format!("at {v:X}")).monospace().color(theme::get().green)),
+                        None => ui.label(RichText::new("not located").color(theme::get().hint)),
+                    };
+                    if ui.selectable_label(w.sel.as_deref() == Some(key), "Locate…").clicked() && w.job.is_none() {
+                        if w.sel.as_deref() != Some(key) {
+                            w.results.clear();
+                            w.msg.clear();
+                        }
+                        w.sel = Some(key.clone());
+                    }
+                    ui.end_row();
+                }
+            });
+            let Some((key, shown, idx)) = w.sel.as_ref().and_then(|s| bases.iter().find(|b| &b.0 == s)) else { return };
+            ui.separator();
+            ui.label(RichText::new(format!("Locate {shown}")).strong());
+            ui.label(
+                "Type what the game shows right now for one or more entries (two or three works best; \
+                 larger numbers narrow it down faster), then press Find.",
+            );
+            let busy = w.job.is_some();
+            egui::ScrollArea::vertical().max_height(260.0).auto_shrink([false, true]).show(ui, |ui| {
+                egui::Grid::new("bases_clues").num_columns(4).striped(true).spacing([12.0, 3.0]).show(ui, |ui| {
+                    ui.label(RichText::new("Entry").strong());
+                    ui.label(RichText::new("Type").strong());
+                    ui.label(RichText::new("Now").strong());
+                    ui.label(RichText::new("Value in game").strong());
+                    ui.end_row();
+                    for &i in idx {
+                        let e = &entries[i];
+                        if !e.vtype.is_numeric() {
+                            continue;
+                        }
+                        ui.label(e.description.trim_matches('"'));
+                        ui.label(e.vtype.label());
+                        let now = match (&e.resolved, &e.current) {
+                            (Ok(_), Some(b)) => format_value(e.vtype, b, e.hex),
+                            _ => "?".into(),
+                        };
+                        ui.label(RichText::new(now).monospace());
+                        let text = w.inputs.entry(i).or_default();
+                        ui.add_enabled(!busy, egui::TextEdit::singleline(text).desired_width(110.0));
+                        ui.end_row();
+                    }
+                });
+            });
+            ui.horizontal(|ui| {
+                if let Some((p, _, _)) = &w.job {
+                    ui.spinner();
+                    ui.add(egui::ProgressBar::new(p.fraction()).desired_width(240.0).show_percentage());
+                    if ui.button("Stop").clicked() {
+                        p.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    ui.ctx().request_repaint_after(Duration::from_millis(100));
+                } else {
+                    start = ui.add_enabled(att.is_some(), egui::Button::new("Find")).clicked();
+                    if att.is_none() {
+                        ui.label(RichText::new("Open the game's process first").color(theme::get().hint));
+                    }
+                }
+            });
+            if !w.msg.is_empty() {
+                ui.label(&w.msg);
+            }
+            if w.results.len() > 1 {
+                egui::ScrollArea::vertical().id_salt("bases_res").max_height(120.0).show(ui, |ui| {
+                    for &r in &w.results {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(format!("{r:X}")).monospace());
+                            if ui.small_button("Use").clicked() {
+                                set = Some((key.clone(), Some(r)));
+                            }
+                        });
+                    }
+                });
+            }
+            ui.horizontal(|ui| {
+                ui.label("Or set the address yourself:");
+                ui.add(egui::TextEdit::singleline(&mut w.manual).font(egui::TextStyle::Monospace).desired_width(160.0));
+                if ui.button("Set").clicked() {
+                    match u64::from_str_radix(w.manual.trim().trim_start_matches("0x"), 16) {
+                        Ok(v) => set = Some((key.clone(), Some(v))),
+                        Err(_) => w.msg = "Type the address in hex".into(),
+                    }
+                }
+                if att.is_some_and(|a| a.bases.contains_key(key)) && ui.button("Forget").clicked() {
+                    set = Some((key.clone(), None));
+                }
+            });
+        });
+        if !open {
+            w.open = false;
+        }
+        if let (Some((key, v)), Some(a)) = (set, self.attached.as_mut()) {
+            match v {
+                Some(v) => a.bases.insert(key, v),
+                None => a.bases.remove(&key),
+            };
+        }
+        if start {
+            self.start_locate(&bases);
+        }
+    }
+
+    fn start_locate(&mut self, bases: &[(String, String, Vec<usize>)]) {
+        let Some(a) = &self.attached else { return };
+        let w = &mut self.bases_win;
+        let Some((_, _, idx)) = w.sel.as_ref().and_then(|s| bases.iter().find(|b| &b.0 == s)) else { return };
+        let mut clues: Vec<Clue> = idx
+            .iter()
+            .filter_map(|&i| {
+                let text = w.inputs.get(&i)?.trim();
+                let e = &self.entries[i];
+                if text.is_empty() {
+                    return None;
+                }
+                Some(Clue { path: locate::parse_base_path(&e.address)?, vt: e.vtype, text: text.to_string() })
+            })
+            .collect();
+        if clues.is_empty() {
+            w.msg = "Type at least one value first.".into();
+            return;
+        }
+        // Scan for the most distinctive value: wide types first, then the largest number.
+        let rank = |c: &Clue| {
+            let wide = matches!(c.vt, ValueType::I32 | ValueType::I64 | ValueType::F32 | ValueType::F64);
+            let mag = c.text.trim().parse::<f64>().map(f64::abs).unwrap_or(0.0);
+            (!wide, -(mag as i64))
+        };
+        clues.sort_by_key(rank);
+        if rank(&clues[0]).0 {
+            w.msg = "Include at least one 4- or 8-byte value (like health or currency); single bytes are too common to search for.".into();
+            return;
+        }
+        let progress = Arc::new(Progress::default());
+        let (tx, rx) = mpsc::channel();
+        let (h, regions, ps, p) = (a.handle.clone(), a.regions.clone(), a.pointer_size, progress.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(locate::locate(&h, &regions, ps, &clues, &p));
+        });
+        w.results.clear();
+        w.msg.clear();
+        w.job = Some((progress, rx, Instant::now()));
     }
 
     fn ui_pointer_scan(&mut self, ctx: &egui::Context) {
@@ -2508,6 +2943,7 @@ impl App {
                 let len = if self.ptr.vt.fixed_size().is_none() { self.ptr.len } else { 0 };
                 self.entries.push(CheatEntry::new("Pointer".into(), p.expr(), self.ptr.vt, len));
                 self.entry_sel = Some(self.entries.len() - 1);
+                self.entry_multi.clear();
             }
         }
     }
@@ -2526,10 +2962,14 @@ impl eframe::App for App {
         self.handle_hotkeys();
 
         theme::resize_edges(ctx);
-        let title = match &self.attached {
+        let mut title = match &self.attached {
             Some(a) if a.alive => format!("RCheat — {}", a.info.title()),
             _ => "RCheat".to_string(),
         };
+        if self.ptrace_cap {
+            // setcap is a standing risk: keep it visible so it isn't forgotten.
+            title.push_str("   ⚠ setcap ptrace is on (remove: sudo setcap -r rcheat)");
+        }
         egui::TopBottomPanel::top("title_bar")
             .frame(egui::Frame::new().fill(theme::get().title_bar))
             .show_separator_line(false)
@@ -2569,6 +3009,7 @@ impl eframe::App for App {
         self.ui_process_dialog(ctx);
         self.ui_memview(ctx);
         self.ui_pointer_scan(ctx);
+        self.ui_bases(ctx);
         self.ui_watch(ctx);
         self.ui_dialogs(ctx);
         self.apply_actions();

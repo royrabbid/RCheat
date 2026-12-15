@@ -232,12 +232,13 @@ impl ProcessHandle {
         }
         let err = io::Error::last_os_error();
         Err(format!(
-            "cannot read memory of PID {} ({err}).\n\n\
-             Linux only lets a debugger read processes it started unless it has CAP_SYS_PTRACE.\n\
-             Fix it once with either:\n  \
-             sudo setcap cap_sys_ptrace=eip {}\n\
-             or (until reboot):\n  \
-             echo 0 | sudo tee /proc/sys/kernel/yama/ptrace_scope",
+            "Cannot read the memory of PID {} ({err}).\n\n\
+             Linux only lets a program read processes it started, or that allow it.\n\
+             Proton games allow it already. For a native Linux game, set its Steam\n\
+             launch options to the line below, then restart the game:\n  \
+             {} --allow-attach %command%\n\n\
+             Last resort, until reboot (affects only your own processes):\n  \
+             sudo sysctl kernel.yama.ptrace_scope=0",
             self.pid,
             std::env::current_exe()
                 .map(|p| p.display().to_string())

@@ -6,6 +6,7 @@ mod ct;
 mod debugger;
 mod app;
 mod hotkey;
+mod locate;
 mod memory;
 mod pointer;
 mod process;
@@ -14,7 +15,53 @@ mod table;
 mod theme;
 mod value;
 
+/// `rcheat --allow-attach <command...>`: used as a Steam launch option
+/// (`…/rcheat --allow-attach %command%`). Loads `librcheat_preload.so` into the game and
+/// everything it starts, so RCheat can attach without setcap or sudo. Never returns.
+fn allow_attach(cmd: &[String]) -> ! {
+    use std::os::unix::process::CommandExt;
+    let Some((prog, args)) = cmd.split_first() else {
+        eprintln!("usage: rcheat --allow-attach <command> [args...]\n\
+                   In Steam, set the game's launch options to: <path>/rcheat --allow-attach %command%");
+        std::process::exit(2);
+    };
+    let mut command = std::process::Command::new(prog);
+    command.args(args);
+    let lib = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(|d| d.join("librcheat_preload.so")))
+        .filter(|p| p.is_file());
+    match lib {
+        Some(lib) => {
+            // Keep anything Steam already preloads (its overlay) and add ours.
+            let mut preload = lib.display().to_string();
+            if let Ok(old) = std::env::var("LD_PRELOAD") {
+                if !old.trim().is_empty() {
+                    preload = format!("{old}:{preload}");
+                }
+            }
+            command.env("LD_PRELOAD", preload);
+        }
+        None => eprintln!("rcheat: librcheat_preload.so not found next to rcheat; starting the game unchanged"),
+    }
+    let err = command.exec();
+    eprintln!("rcheat: could not start {prog}: {err}");
+    std::process::exit(127);
+}
+
 fn main() -> eframe::Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(i) = args.iter().position(|a| a == "--allow-attach") {
+        allow_attach(&args[i + 1..]);
+    }
+    if process::is_root() {
+        eprintln!(
+            "RCheat refuses to run as root: a whole GUI app with root rights is a security risk,\n\
+             and games never run as root anyway. Start it as your normal user.\n\
+             For native Linux games, use the Steam launch option `rcheat --allow-attach %command%`."
+        );
+        std::process::exit(1);
+    }
     if std::env::args().any(|a| a == "--list") {
         // Headless: print detected processes, Steam games first.
         let mut procs = process::list_processes();

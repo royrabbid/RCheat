@@ -164,6 +164,7 @@ fn trace(
     shared: &Mutex<Shared>,
     stop: &AtomicBool,
 ) -> Result<(), String> {
+    crate::process::check_owner(pid)?;
     let (waddr, wlen) = watch_range(addr, size);
     let dr7 = dr7_for(kind, wlen);
     let mem = ProcessHandle::open(pid);
@@ -184,7 +185,7 @@ fn trace(
             } else if tids.is_empty() && errno() == libc::EPERM {
                 return Err(format!(
                     "ptrace attach to PID {pid} was refused (EPERM). Another debugger may be attached, \
-                     or RCheat needs CAP_SYS_PTRACE (sudo setcap cap_sys_ptrace=eip …)."
+                     or the game was not started with `rcheat --allow-attach %command%` (see the README)."
                 ));
             }
         }

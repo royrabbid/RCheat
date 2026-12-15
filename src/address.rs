@@ -10,6 +10,10 @@ pub struct Resolver<'a> {
     pub pointer_size: usize,
     /// Symbols registered by scripts (`registersymbol`), keys lower-case.
     pub symbols: Option<&'a std::collections::HashMap<String, u64>>,
+    /// Table bases located by RCheat (lower-case names): `[name]` evaluates to the
+    /// object address directly. In Cheat Engine a script stores that pointer in a
+    /// variable; RCheat finds the object by reading memory instead.
+    pub bases: Option<&'a std::collections::HashMap<String, u64>>,
 }
 
 impl Resolver<'_> {
@@ -51,6 +55,9 @@ impl Resolver<'_> {
             None => Err("unexpected end of address".into()),
             Some('[') => {
                 *pos += 1;
+                if let Some(v) = self.base_ref(c, pos) {
+                    return Ok(v);
+                }
                 let addr = self.expr(c, pos)?;
                 skip_ws(c, pos);
                 if c.get(*pos) != Some(&']') {
@@ -104,6 +111,17 @@ impl Resolver<'_> {
                 self.module(tok).ok_or_else(|| format!("\"{tok}\" is not a hex number or loaded module"))
             }
         }
+    }
+
+    /// `[name]` where `name` is a located table base: returns its object address and
+    /// moves past the `]`. `pos` points just after the `[`.
+    fn base_ref(&self, c: &[char], pos: &mut usize) -> Option<u64> {
+        let bases = self.bases?;
+        let close = (*pos..c.len()).find(|&i| c[i] == ']')?;
+        let name: String = c[*pos..close].iter().collect::<String>().trim().to_ascii_lowercase();
+        let v = *bases.get(&name)?;
+        *pos = close + 1;
+        Some(v)
     }
 
     fn module(&self, name: &str) -> Option<u64> {
@@ -170,7 +188,7 @@ mod tests {
     #[test]
     fn resolves() {
         let m = mods();
-        let r = Resolver { handle: None, modules: &m, pointer_size: 8, symbols: None };
+        let r = Resolver { handle: None, modules: &m, pointer_size: 8, symbols: None, bases: None };
         assert_eq!(r.resolve("1000").unwrap(), 0x1000);
         assert_eq!(r.resolve("0x10 + 10").unwrap(), 0x20);
         assert_eq!(r.resolve("game.exe+10").unwrap(), 0x400010);

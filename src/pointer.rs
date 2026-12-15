@@ -235,7 +235,7 @@ mod tests {
         let want = PointerPath { module: m.name.clone(), base_off: holder_addr - m.base, offsets: vec![0x18, 0x8] };
         assert!(res.paths.contains(&want), "expected {} among {} paths", want.expr(), res.paths.len());
 
-        let r = Resolver { handle: Some(&h), modules: &modules, pointer_size: 8, symbols: None };
+        let r = Resolver { handle: Some(&h), modules: &modules, pointer_size: 8, symbols: None, bases: None };
         assert_eq!(r.resolve(&want.expr()).unwrap(), target);
         assert!(rescan(&res.paths, &r, target).contains(&want));
         std::hint::black_box((&inner, &outer));
@@ -254,7 +254,7 @@ mod tests {
         let req = ScanRequest { vt: ValueType::I64, scan_type: ScanType::Exact, value1: "100".into(), value2: String::new(), hex: false, case_insensitive: false };
         let st = ScanSettings { start: 0, end: 0x7FFF_FFFF_FFFF, writable_only: true, include_exec: false, alignment: 8 };
         let ScanResults::List { addrs, .. } = first_scan(&h, &regions, &st, &req, &Progress::default()).unwrap() else { panic!() };
-        let r = Resolver { handle: Some(&h), modules: &modules, pointer_size: 8, symbols: None };
+        let r = Resolver { handle: Some(&h), modules: &modules, pointer_size: 8, symbols: None, bases: None };
         // Try a few non-static candidates; report the first one with paths.
         for &target in addrs.iter().filter(|&&a| crate::address::describe(a, &modules).is_none()).step_by(addrs.len().max(40) / 40).take(40) {
             let t = std::time::Instant::now();

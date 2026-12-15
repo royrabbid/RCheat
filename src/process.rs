@@ -267,3 +267,56 @@ pub fn is_alive(pid: i32) -> bool {
 pub fn current_uid() -> u32 {
     unsafe { libc::getuid() }
 }
+
+/// RCheat only ever attaches to processes that belong entirely to the user running it.
+/// Even if the binary has been given `CAP_SYS_PTRACE`, root, system and other users'
+/// processes (and set-uid programs) stay off limits. Games always run as the user.
+pub fn check_owner(pid: i32) -> Result<(), String> {
+    let me = current_uid();
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status"))
+        .map_err(|e| format!("PID {pid} is gone or unreadable ({e})."))?;
+    let ids: Vec<u32> = status
+        .lines()
+        .find_map(|l| l.strip_prefix("Uid:"))
+        .map(|v| v.split_whitespace().filter_map(|x| x.parse().ok()).collect())
+        .unwrap_or_default();
+    // Real, effective and saved user ids must all be ours.
+    if ids.len() >= 3 && ids[..3].iter().all(|&u| u == me) {
+        Ok(())
+    } else {
+        Err(format!(
+            "PID {pid} belongs to another user or to the system, so RCheat won't attach to it. \
+             RCheat only works on your own processes (games always are)."
+        ))
+    }
+}
+
+/// True if RCheat is running with `CAP_SYS_PTRACE` in effect (for example after `setcap`).
+pub fn has_ptrace_cap() -> bool {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("CapEff:"))
+                .and_then(|v| u64::from_str_radix(v.trim(), 16).ok())
+        })
+        .is_some_and(|caps| caps & (1 << 19) != 0) // bit 19 = CAP_SYS_PTRACE
+}
+
+/// True if RCheat is running as root (effective user id 0).
+pub fn is_root() -> bool {
+    unsafe { libc::geteuid() == 0 }
+}
+
+#[cfg(test)]
+mod owner_tests {
+    use super::*;
+
+    #[test]
+    fn own_process_allowed_init_refused() {
+        assert!(check_owner(std::process::id() as i32).is_ok());
+        if !is_root() {
+            assert!(check_owner(1).is_err(), "PID 1 (systemd, root) must be refused");
+        }
+    }
+}
